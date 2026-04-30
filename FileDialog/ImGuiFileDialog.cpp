@@ -183,13 +183,13 @@ SOFTWARE.
 #define createDirButtonString "+"
 #endif // createDirButtonString
 #ifndef okButtonString
-#define okButtonString "OK"
+#define okButtonString "确定"
 #endif // okButtonString
 #ifndef okButtonWidth
 #define okButtonWidth 0.0f
 #endif // okButtonWidth
 #ifndef cancelButtonString
-#define cancelButtonString "Cancel"
+#define cancelButtonString "取消"
 #endif // cancelButtonString
 #ifndef cancelButtonWidth
 #define cancelButtonWidth 0.0f
@@ -205,85 +205,85 @@ SOFTWARE.
 #define resetButtonString "R"
 #endif // resetButtonString
 #ifndef devicesButtonString
-#define devicesButtonString "Devices"
+#define devicesButtonString "设备"
 #endif // devicesButtonString
 #ifndef editPathButtonString
 #define editPathButtonString "E"
 #endif // editPathButtonString
 #ifndef searchString
-#define searchString "Search :"
+#define searchString "搜索 :"
 #endif // searchString
 #ifndef dirEntryString
-#define dirEntryString "[Dir]"
+#define dirEntryString "[目录]"
 #endif // dirEntryString
 #ifndef linkEntryString
-#define linkEntryString "[Link]"
+#define linkEntryString "[链接]"
 #endif // linkEntryString
 #ifndef fileEntryString
-#define fileEntryString "[File]"
+#define fileEntryString "[文件]"
 #endif // fileEntryString
 #ifndef fileNameString
-#define fileNameString "File Name:"
+#define fileNameString "文件名:"
 #endif // fileNameString
 #ifndef dirNameString
-#define dirNameString "Directory Path:"
+#define dirNameString "目录路径:"
 #endif // dirNameString
 #ifndef buttonResetSearchString
-#define buttonResetSearchString "Reset search"
+#define buttonResetSearchString "重置搜索"
 #endif // buttonResetSearchString
 #ifndef buttonDriveString
-#define buttonDriveString "Devices"
+#define buttonDriveString "设备"
 #endif // buttonDriveString
 #ifndef buttonEditPathString
-#define buttonEditPathString "Edit path\nYou can also right click on path buttons"
+#define buttonEditPathString "编辑路径\n你也可以右键点击路径按钮"
 #endif // buttonEditPathString
 #ifndef buttonResetPathString
-#define buttonResetPathString "Reset to current directory"
+#define buttonResetPathString "重置到当前目录"
 #endif // buttonResetPathString
 #ifndef buttonCreateDirString
-#define buttonCreateDirString "Create Directory"
+#define buttonCreateDirString "创建目录"
 #endif // buttonCreateDirString
 #ifndef tableHeaderAscendingIcon
-#define tableHeaderAscendingIcon "A|"
+#define tableHeaderAscendingIcon "升序|"
 #endif // tableHeaderAscendingIcon
 #ifndef tableHeaderDescendingIcon
-#define tableHeaderDescendingIcon "D|"
+#define tableHeaderDescendingIcon "降序|"
 #endif // tableHeaderDescendingIcon
 #ifndef tableHeaderFileNameString
-#define tableHeaderFileNameString "File name"
+#define tableHeaderFileNameString "文件名"
 #endif // tableHeaderFileNameString
 #ifndef tableHeaderFileTypeString
-#define tableHeaderFileTypeString "Type"
+#define tableHeaderFileTypeString "类型"
 #endif // tableHeaderFileTypeString
 #ifndef tableHeaderFileSizeString
-#define tableHeaderFileSizeString "Size"
+#define tableHeaderFileSizeString "大小"
 #endif // tableHeaderFileSizeString
 #ifndef tableHeaderFileDateString
-#define tableHeaderFileDateString "Date"
+#define tableHeaderFileDateString "日期"
 #endif // tableHeaderFileDateString
 #ifndef fileSizeBytes
-#define fileSizeBytes "o"
+#define fileSizeBytes "B"
 #endif // fileSizeBytes
 #ifndef fileSizeKiloBytes
-#define fileSizeKiloBytes "Ko"
+#define fileSizeKiloBytes "KB"
 #endif // fileSizeKiloBytes
 #ifndef fileSizeMegaBytes
-#define fileSizeMegaBytes "Mo"
+#define fileSizeMegaBytes "MB"
 #endif // fileSizeMegaBytes
 #ifndef fileSizeGigaBytes
-#define fileSizeGigaBytes "Go"
+#define fileSizeGigaBytes "GB"
 #endif // fileSizeGigaBytes
 #ifndef OverWriteDialogTitleString
-#define OverWriteDialogTitleString "The selected file already exists!"
+#define OverWriteDialogTitleString "文件已存在!"
 #endif // OverWriteDialogTitleString
 #ifndef OverWriteDialogMessageString
-#define OverWriteDialogMessageString "Are you sure you want to overwrite it?"
+#define OverWriteDialogMessageString "你确定要覆盖它吗?"
 #endif // OverWriteDialogMessageString
 #ifndef OverWriteDialogConfirmButtonString
-#define OverWriteDialogConfirmButtonString "Confirm"
+#define OverWriteDialogConfirmButtonString "确认"
 #endif // OverWriteDialogConfirmButtonString
 #ifndef OverWriteDialogCancelButtonString
-#define OverWriteDialogCancelButtonString "Cancel"
+#define OverWriteDialogCancelButtonString "取消"
 #endif // OverWriteDialogCancelButtonString
 #ifndef DateTimeFormat
 // see strftime functionin <ctime> for customize
@@ -360,13 +360,13 @@ inline bool inRadioButton(const char *vLabel, bool vToggled)
 #define defaultPlacePaneWith 150.0f
 #endif // defaultPlacePaneWith
 #ifndef placesButtonString
-#define placesButtonString "Places"
+#define placesButtonString "收藏"
 #endif // placesButtonString
 #ifndef placesButtonHelpString
-#define placesButtonHelpString "Places"
+#define placesButtonHelpString "收藏位置"
 #endif // placesButtonHelpString
 #ifndef placesBookmarksGroupName
-#define placesBookmarksGroupName "Bookmarks"
+#define placesBookmarksGroupName "书签"
 #endif // placesBookmarksGroupName
 #ifndef PLACES_BOOKMARK_DEFAULT_OPEPEND
 #define PLACES_BOOKMARK_DEFAULT_OPEPEND true
@@ -378,7 +378,7 @@ inline bool inRadioButton(const char *vLabel, bool vToggled)
 #define placesBookmarksDisplayOrder 0
 #endif // placesBookmarksDisplayOrder
 #ifndef placesDevicesGroupName
-#define placesDevicesGroupName "Devices"
+#define placesDevicesGroupName "设备"
 #endif // placesDevicesGroupName
 #ifndef placesDevicesDisplayOrder
 #define placesDevicesDisplayOrder 10
@@ -390,7 +390,7 @@ inline bool inRadioButton(const char *vLabel, bool vToggled)
 #define removePlaceButtonString "-"
 #endif // removePlaceButtonString
 #ifndef validatePlaceButtonString
-#define validatePlaceButtonString "ok"
+#define validatePlaceButtonString "确定"
 #endif // validatePlaceButtonString
 #ifndef editPlaceButtonString
 #define editPlaceButtonString "E"

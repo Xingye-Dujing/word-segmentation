@@ -1,8 +1,3 @@
-#include "imgui.h"
-#include "imgui_impl_glfw.h"
-#include "imgui_impl_opengl3.h"
-#include "ImGuiFileDialog.h"
-#include <GLFW/glfw3.h>
 #include <stdio.h>
 #include <string>
 #include <vector>
@@ -11,7 +6,12 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <GLFW/glfw3.h>
 #include "cppjieba/Jieba.hpp"
+#include "imgui.h"
+#include "imgui_impl_glfw.h"
+#include "imgui_impl_opengl3.h"
+#include "ImGuiFileDialog.h"
 
 // 全局变量：保存应用状态
 static char inputText[65536] = "";   // 直接输入的文本
@@ -267,8 +267,6 @@ int main(int, char **)
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                          ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        ImGui::Separator();
-
         // ---------- 输入区域 ----------
         if (ImGui::BeginChild("InputArea", ImVec2(0, 300), true))
         {
@@ -472,9 +470,9 @@ int main(int, char **)
                 std::ofstream out(savePath, std::ios::out | std::ios::trunc);
                 if (out.is_open())
                 {
-                    out << "=== 分词结果(HMM) ===\n"
+                    out << "=== 分词结果 (HMM) ===\n"
                         << resultCutHMM << "\n\n";
-                    out << "=== 分词结果(无HMM) ===\n"
+                    out << "=== 分词结果 (无 HMM) ===\n"
                         << resultCutNoHMM << "\n\n";
                     out << "=== 全模式分词 ===\n"
                         << resultCutAll << "\n\n";
