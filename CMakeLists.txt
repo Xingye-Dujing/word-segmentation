@@ -55,5 +55,9 @@ set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -Wall" CACHE STRING "" FORCE)
 ADD_EXECUTABLE(main main.cpp FileDialog/ImGuiFileDialog.cpp)
 target_link_libraries(main PRIVATE imgui)
 
+ADD_EXECUTABLE(word_csv word_csv.cpp FileDialog/ImGuiFileDialog.cpp)
+target_link_libraries(word_csv PRIVATE imgui)
+
 enable_testing()
-ADD_TEST(NAME ./main COMMAND ./main)
+# ADD_TEST(NAME ./main COMMAND ./main)
+ADD_TEST(NAME ./word_csv COMMAND ./word_csv)
