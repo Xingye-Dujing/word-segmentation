@@ -70,10 +70,14 @@ set(CMAKE_CXX_FLAGS_DEBUG "-g -O0 -Wall" CACHE STRING "" FORCE)
 # ADD_EXECUTABLE(word_csv word_csv.cpp FileDialog/ImGuiFileDialog.cpp)
 # target_link_libraries(word_csv PRIVATE imgui)
 
-ADD_EXECUTABLE(word_chart word_chart.cpp FileDialog/ImGuiFileDialog.cpp)
-target_link_libraries(word_chart PRIVATE implot)
+# ADD_EXECUTABLE(word_chart word_chart.cpp FileDialog/ImGuiFileDialog.cpp)
+# target_link_libraries(word_chart PRIVATE implot)
+
+ADD_EXECUTABLE(whole whole.cpp FileDialog/ImGuiFileDialog.cpp)
+target_link_libraries(whole PRIVATE implot)
 
 enable_testing()
 # ADD_TEST(NAME ./main COMMAND ./main)
 # ADD_TEST(NAME ./word_csv COMMAND ./word_csv)
-ADD_TEST(NAME ./word_chart COMMAND ./word_chart)
+# ADD_TEST(NAME ./word_chart COMMAND ./word_chart)
+ADD_TEST(NAME ./whole COMMAND ./whole)
