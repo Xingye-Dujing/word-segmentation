@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # 1. 配置与生成构建系统（-B 会自动创建 build 目录）
-cmake -B ./build
+cmake -B ./build -DCMAKE_BUILD_TYPE=Release
 
 # 检查上一步是否执行成功，如果失败则退出脚本，不再继续执行
 if [ $? -ne 0 ]; then

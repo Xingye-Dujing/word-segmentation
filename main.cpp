@@ -8,9 +8,12 @@
 #include <sstream>
 #include <iostream>
 #include <memory>
-#include <cctype>
+#include <chrono>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <filesystem>
 #include <GLFW/glfw3.h>
-
 #include "cppjieba/Jieba.hpp"
 #include "cppjieba/TextRankExtractor.hpp"
 #include "imgui.h"
@@ -18,10 +21,98 @@
 #include "imgui_impl_opengl3.h"
 #include "ImGuiFileDialog.h"
 
-// ======================= 全局状态与配置 =======================
+/* 通知系统 */
+struct Notification {
+    std::string message;
+    double startTime;
+    double duration;
+    float alpha;
+};
+static std::vector<Notification> notifications;
+static std::mutex notifications_mutex;
+
+static double GetCurrentTime() {
+    return glfwGetTime();
+}
+
+static void AddNotification(const std::string& msg, double duration = 3.0) {
+    std::lock_guard<std::mutex> lock(notifications_mutex);
+    Notification notif;
+    notif.message = msg;
+    notif.startTime = GetCurrentTime();
+    notif.duration = duration;
+    notif.alpha = 1.0f;
+    notifications.push_back(notif);
+}
+
+static void UpdateNotifications() {
+    std::lock_guard<std::mutex> lock(notifications_mutex);
+    double now = GetCurrentTime();
+    for (auto it = notifications.begin(); it != notifications.end();) {
+        double elapsed = now - it->startTime;
+        if (elapsed >= it->duration) {
+            it = notifications.erase(it);
+        } else {
+            if (elapsed > it->duration - 0.5) {
+                it->alpha = 1.0f - (elapsed - (it->duration - 0.5f)) / 0.5f;
+            } else {
+                it->alpha = 1.0f;
+            }
+            ++it;
+        }
+    }
+}
+
+static void DrawNotifications() {
+    std::lock_guard<std::mutex> lock(notifications_mutex);
+    if (notifications.empty()) return;
+    ImGuiIO& io = ImGui::GetIO();
+    float paddingX = 20.0f;
+    float paddingY = 12.0f;
+    float margin = 15.0f;
+    float maxWidth = 500.0f;
+
+    float cumulativeHeight = 0.0f;
+    for (auto it = notifications.rbegin(); it != notifications.rend(); ++it) {
+        ImVec2 textSize = ImGui::CalcTextSize(it->message.c_str());
+        float width = textSize.x + paddingX * 2;
+        if (width > maxWidth) width = maxWidth;
+        float height = textSize.y + paddingY * 2;
+
+        ImVec2 windowPos = ImVec2(io.DisplaySize.x - width - margin,
+                                  io.DisplaySize.y - margin - cumulativeHeight - height);
+        ImVec2 windowSize = ImVec2(width, height);
+
+        ImGui::SetNextWindowPos(windowPos);
+        ImGui::SetNextWindowSize(windowSize);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, it->alpha);
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(1.0f, 0.97f, 0.85f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.2f, 0.3f, 0.3f, 1.0f));
+
+        ImGui::Begin(("##notif_" + std::to_string(std::distance(notifications.rbegin(), it))).c_str(),
+                     nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing |
+                     ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
+
+        float textWidth = ImGui::CalcTextSize(it->message.c_str()).x;
+        float textHeight = ImGui::CalcTextSize(it->message.c_str()).y;
+        ImGui::SetCursorPosX((windowSize.x - textWidth) * 0.5f);
+        ImGui::SetCursorPosY((windowSize.y - textHeight) * 0.5f);
+        ImGui::Text("%s", it->message.c_str());
+
+        ImGui::End();
+        ImGui::PopStyleColor(2);
+        ImGui::PopStyleVar(3);
+        cumulativeHeight += height + 10.0f;
+    }
+}
+
+/* 全局状态与配置 */
 static char filePath[256] = "";
 static std::string fileContent;
-static std::string statusMessage;
 static bool fileLoaded = false;
 
 // 分词引擎
@@ -59,17 +150,31 @@ static bool enableStopwordFilter = false;
 static int freqSegMethod = 0;
 static const char* freqSegNames[] = { "混合 HMM 开启", "混合 HMM 关闭", "全模式", "搜索引擎模式", "HMM 单独" };
 
-// 存储各分词结果
+// 存储各分词的完整结果
 static std::string resultCutHMM, resultCutNoHMM, resultCutAll, resultCutForSearch, resultCutHMMOnly, resultCutSmall;
-static std::vector<std::pair<std::string, std::string>> tagResult;
-static std::vector<std::pair<std::string, int>> wordFreq;
+static std::vector<std::pair<std::string, std::string>> tagResultFull;
+static std::vector<std::pair<std::string, int>> wordFreqFull;
 static std::vector<cppjieba::KeywordExtractor::Word> keywordResult;
 static std::vector<cppjieba::TextRankExtractor::Word> textrankResult;
+static std::string fullCutHMM, fullCutNoHMM, fullCutAll, fullCutForSearch, fullCutHMMOnly, fullCutSmall;
 
-// 分页
-static int tagCurrentPage = 0, freqCurrentPage = 0;
-static const int itemsPerPage = 20;
-static bool hasResult = false;
+// 预览用的数据
+static std::vector<std::pair<std::string, std::string>> tagResultPreview;
+static std::vector<std::pair<std::string, int>> wordFreqPreview;
+static const size_t PREVIEW_MAX_ITEMS = 500;
+static const size_t PREVIEW_MAX_SEG_LEN = 6000;   // 分词结果预览最大字符数
+
+// 互斥锁保护所有结果变量
+static std::mutex result_mutex;
+
+// 异步任务标志
+static std::atomic<bool> isProcessing(false);
+static std::thread analysisThread;
+
+// 分页相关
+static int tagCurrentPage = 0;
+static int freqCurrentPage = 0;
+static const int ITEMS_PER_PAGE = 50;
 
 // 保存选项
 static bool saveToFile = false;
@@ -77,6 +182,11 @@ static char saveDir[256] = "./output";
 static char savePrefix[256] = "analysis_result";
 
 // 辅助函数
+static std::string TrimTrailingWhitespace(const std::string& str) {
+    size_t end = str.find_last_not_of(" \t\n\r\f\v");
+    return (end == std::string::npos) ? "" : str.substr(0, end + 1);
+}
+
 template<typename T>
 static std::string Join(const T& container, const std::string& delim) {
     std::stringstream ss;
@@ -87,162 +197,283 @@ static std::string Join(const T& container, const std::string& delim) {
     return ss.str();
 }
 
-// 重建引擎
-static void RebuildEngines() {
-    try {
-        g_jieba.reset(new cppjieba::Jieba(dictPath, modelPath, userDictPath, idfPath, stopWordsPath));
-        g_textRankExtractor.reset(new cppjieba::TextRankExtractor(dictPath, modelPath, stopWordsPath, userDictPath));
-        LoadStopwords();
-        statusMessage = "引擎配置已更新，停用词表已加载";
-    } catch (const std::exception& e) {
-        statusMessage = std::string("引擎创建失败: ") + e.what();
-        g_jieba.reset();
-        g_textRankExtractor.reset();
-    }
+// 截断字符串用于预览
+static std::string TruncateForPreview(const std::string& s, size_t maxLen = PREVIEW_MAX_SEG_LEN) {
+    if (s.length() <= maxLen) return s;
+    return s.substr(0, maxLen) + "\n... (内容过长，仅显示前" + std::to_string(maxLen) + "字符)";
 }
 
 static bool IsStopword(const std::string& word) {
     return enableStopwordFilter && (stopwordsSet.find(word) != stopwordsSet.end());
 }
 
-// 执行完整分析
-static void PerformAnalysis() {
-    if (!g_jieba || !g_textRankExtractor) {
-        statusMessage = "错误: 分词引擎未初始化，请检查词典路径";
-        return;
+// 重建引擎（主线程调用）
+static void RebuildEngines() {
+    try {
+        g_jieba.reset(new cppjieba::Jieba(dictPath, modelPath, userDictPath, idfPath, stopWordsPath));
+        g_textRankExtractor.reset(new cppjieba::TextRankExtractor(dictPath, modelPath, stopWordsPath, userDictPath));
+        LoadStopwords();
+        AddNotification("引擎配置已更新，停用词表已加载", 2.5);
+    } catch (const std::exception& e) {
+        std::string err = std::string("引擎创建失败: ") + e.what();
+        AddNotification(err, 3.0);
+        g_jieba.reset();
+        g_textRankExtractor.reset();
     }
-    if (fileContent.empty()) {
-        statusMessage = "错误: 未加载文件或文件内容为空，请先加载一个文本文件";
-        return;
-    }
+}
+
+// 实际执行分析的工作函数（在后台线程运行）
+static void AnalysisTask(
+    std::string text,
+    bool hmm, bool cutAll, bool cutForSearch, bool cutHMM, bool cutSmall, int smallLen,
+    bool stopwordFilter, int freqMethod,
+    cppjieba::Jieba* jieba,
+    cppjieba::TextRankExtractor* textRankExtractor,
+    const std::unordered_set<std::string>& stopwords
+) {
+    // 临时存储完整结果
+    std::string tmpCutHMM, tmpCutNoHMM, tmpCutAll, tmpCutForSearch, tmpCutHMMOnly, tmpCutSmall;
+    std::vector<std::pair<std::string, std::string>> tmpTagResult;
+    std::vector<std::pair<std::string, int>> tmpWordFreq;
+    std::vector<cppjieba::KeywordExtractor::Word> tmpKeyword;
+    std::vector<cppjieba::TextRankExtractor::Word> tmpTextRank;
 
     std::vector<std::string> words;
-    if (enableHMM) {
-        words.clear(); g_jieba->Cut(fileContent, words, true);
-        resultCutHMM = Join(words, " / ");
-    } else resultCutHMM.clear();
 
-    if (enableCutAll) {
-        words.clear(); g_jieba->CutAll(fileContent, words);
-        resultCutAll = Join(words, " / ");
-    } else resultCutAll.clear();
+    // 分词
+    if (hmm) {
+        words.clear(); jieba->Cut(text, words, true);
+        tmpCutHMM = Join(words, " / ");
+    }
+    if (cutAll) {
+        words.clear(); jieba->CutAll(text, words);
+        tmpCutAll = Join(words, " / ");
+    }
+    if (cutForSearch) {
+        words.clear(); jieba->CutForSearch(text, words, true);
+        tmpCutForSearch = Join(words, " / ");
+    }
+    if (cutHMM) {
+        words.clear(); jieba->CutHMM(text, words);
+        tmpCutHMMOnly = Join(words, " / ");
+    }
+    if (cutSmall) {
+        words.clear(); jieba->CutSmall(text, words, smallLen);
+        tmpCutSmall = Join(words, " / ");
+    }
+    words.clear(); jieba->Cut(text, words, false);
+    tmpCutNoHMM = Join(words, " / ");
 
-    if (enableCutForSearch) {
-        words.clear(); g_jieba->CutForSearch(fileContent, words, true);
-        resultCutForSearch = Join(words, " / ");
-    } else resultCutForSearch.clear();
+    // 词性标注
+    jieba->Tag(text, tmpTagResult);
 
-    if (enableCutHMM) {
-        words.clear(); g_jieba->CutHMM(fileContent, words);
-        resultCutHMMOnly = Join(words, " / ");
-    } else resultCutHMMOnly.clear();
-
-    if (enableCutSmall) {
-        words.clear(); g_jieba->CutSmall(fileContent, words, smallWordMaxLen);
-        resultCutSmall = Join(words, " / ");
-    } else resultCutSmall.clear();
-
-    words.clear(); g_jieba->Cut(fileContent, words, false);
-    resultCutNoHMM = Join(words, " / ");
-
-    tagResult.clear();
-    g_jieba->Tag(fileContent, tagResult);
-    tagCurrentPage = 0;
-
+    // 词频统计
     std::vector<std::string> freqWords;
-    switch (freqSegMethod) {
-        case 0: g_jieba->Cut(fileContent, freqWords, true); break;
-        case 1: g_jieba->Cut(fileContent, freqWords, false); break;
-        case 2: g_jieba->CutAll(fileContent, freqWords); break;
-        case 3: g_jieba->CutForSearch(fileContent, freqWords, true); break;
-        case 4: g_jieba->CutHMM(fileContent, freqWords); break;
-        default: g_jieba->Cut(fileContent, freqWords, true);
+    switch (freqMethod) {
+        case 0: jieba->Cut(text, freqWords, true); break;
+        case 1: jieba->Cut(text, freqWords, false); break;
+        case 2: jieba->CutAll(text, freqWords); break;
+        case 3: jieba->CutForSearch(text, freqWords, true); break;
+        case 4: jieba->CutHMM(text, freqWords); break;
+        default: jieba->Cut(text, freqWords, true);
     }
     std::unordered_map<std::string, int> freqMap;
     for (auto& w : freqWords) {
-        if (IsStopword(w)) continue;
+        if (stopwordFilter && stopwords.find(w) != stopwords.end()) continue;
         freqMap[w]++;
     }
-    wordFreq.assign(freqMap.begin(), freqMap.end());
-    std::sort(wordFreq.begin(), wordFreq.end(),
+    tmpWordFreq.assign(freqMap.begin(), freqMap.end());
+    std::sort(tmpWordFreq.begin(), tmpWordFreq.end(),
               [](const auto& a, const auto& b) { return a.second > b.second; });
-    freqCurrentPage = 0;
 
+    // 关键词提取
     const size_t topK = 15;
-    keywordResult.clear();
-    g_jieba->extractor.Extract(fileContent, keywordResult, topK);
-    textrankResult.clear();
-    g_textRankExtractor->Extract(fileContent, textrankResult, topK);
+    jieba->extractor.Extract(text, tmpKeyword, topK);
+    textRankExtractor->Extract(text, tmpTextRank, topK);
 
-    hasResult = true;
-    statusMessage = std::string("分析完成") + (enableStopwordFilter ? " (已过滤停用词)" : " (未过滤停用词)");
+    // 生成预览数据（限制条目/长度）
+    std::vector<std::pair<std::string, std::string>> tagPreview;
+    std::vector<std::pair<std::string, int>> freqPreview;
+    size_t count = 0;
+    for (auto& p : tmpTagResult) {
+        if (stopwordFilter && stopwords.find(p.first) != stopwords.end()) continue;
+        if (count >= PREVIEW_MAX_ITEMS) break;
+        tagPreview.push_back(p);
+        ++count;
+    }
+    count = 0;
+    for (auto& p : tmpWordFreq) {
+        if (count >= PREVIEW_MAX_ITEMS) break;
+        freqPreview.push_back(p);
+        ++count;
+    }
+
+    // 加锁更新全局结果（完整 + 预览）
+    {
+        std::lock_guard<std::mutex> lock(result_mutex);
+        // 预览截断
+        resultCutHMM      = TruncateForPreview(tmpCutHMM);
+        resultCutNoHMM    = TruncateForPreview(tmpCutNoHMM);
+        resultCutAll      = TruncateForPreview(tmpCutAll);
+        resultCutForSearch= TruncateForPreview(tmpCutForSearch);
+        resultCutHMMOnly  = TruncateForPreview(tmpCutHMMOnly);
+        resultCutSmall    = TruncateForPreview(tmpCutSmall);
+        tagResultPreview  = std::move(tagPreview);
+        wordFreqPreview   = std::move(freqPreview);
+        // 完整结果
+        fullCutHMM        = tmpCutHMM;
+        fullCutNoHMM      = tmpCutNoHMM;
+        fullCutAll        = tmpCutAll;
+        fullCutForSearch  = tmpCutForSearch;
+        fullCutHMMOnly    = tmpCutHMMOnly;
+        fullCutSmall      = tmpCutSmall;
+        tagResultFull     = std::move(tmpTagResult);
+        wordFreqFull      = std::move(tmpWordFreq);
+        keywordResult     = std::move(tmpKeyword);
+        textrankResult    = std::move(tmpTextRank);
+    }
+
+    // 通知完成
+    std::string msg = std::string("分析完成") + (stopwordFilter ? " (已过滤停用词)" : " (未过滤停用词)");
+    AddNotification(msg, 2.5);
+    isProcessing = false;
 }
 
-// 保存结果
+// 启动异步分析
+static void PerformAnalysis() {
+    if (isProcessing) {
+        AddNotification("已有分析任务进行中，请稍后", 2.0);
+        return;
+    }
+    if (!g_jieba || !g_textRankExtractor) {
+        AddNotification("错误: 分词引擎未初始化，请检查词典路径", 3.0);
+        return;
+    }
+    if (fileContent.empty()) {
+        AddNotification("错误: 未加载文件或文件内容为空，请先加载一个文本文件", 3.0);
+        return;
+    }
+
+    // 捕获当前配置快照
+    std::string textCopy = fileContent;
+    bool hmm = enableHMM;
+    bool cutAll = enableCutAll;
+    bool cutForSearch = enableCutForSearch;
+    bool cutHMM = enableCutHMM;
+    bool cutSmall = enableCutSmall;
+    int smallLen = smallWordMaxLen;
+    bool stopwordFilter = enableStopwordFilter;
+    int freqMethod = freqSegMethod;
+    auto* jieba = g_jieba.get();
+    auto* textRank = g_textRankExtractor.get();
+    auto stopwords = stopwordsSet;   // 复制停用词表
+
+    isProcessing = true;
+    // 分离线程
+    if (analysisThread.joinable()) analysisThread.join();
+    analysisThread = std::thread([textCopy, hmm, cutAll, cutForSearch, cutHMM, cutSmall, smallLen,
+                                   stopwordFilter, freqMethod, jieba, textRank, stopwords]() {
+        AnalysisTask(textCopy, hmm, cutAll, cutForSearch, cutHMM, cutSmall, smallLen,
+                     stopwordFilter, freqMethod, jieba, textRank, stopwords);
+    });
+    analysisThread.detach();   // 分离，让后台线程独立运行
+    AddNotification("开始分析，请稍候...", 2.0);
+}
+
+// 保存完整结果（同步，但分析过程中禁止调用）
 static void SaveResultsToFiles() {
-    if (!hasResult) {
-        statusMessage = "没有可保存的结果，请先执行分析";
+    if (isProcessing) {
+        AddNotification("分析进行中，请等待完成后再保存", 2.5);
         return;
     }
+    std::lock_guard<std::mutex> lock(result_mutex);
+    if (tagResultFull.empty() && wordFreqFull.empty()) {
+        AddNotification("没有可保存的结果，请先执行分析", 2.5);
+        return;
+    }
+
+    // 创建目录
+    std::error_code ec;
+    if (!std::filesystem::create_directories(saveDir, ec)) {
+        if (ec) {
+            AddNotification("无法创建目录: " + std::string(saveDir) + " 错误: " + ec.message(), 4.0);
+            return;
+        }
+    }
+
     std::string basePath = std::string(saveDir) + "/" + std::string(savePrefix);
-    std::string reportPath = basePath + "_report.txt";
-    std::ofstream report(reportPath);
-    if (!report.is_open()) {
-        statusMessage = "无法创建报告文件: " + reportPath;
+
+    // 1. 保存完整分词结果
+    std::string segPath = basePath + "_segmentation.txt";
+    std::ofstream segFile(segPath);
+    if (!segFile.is_open()) {
+        AddNotification("无法创建分词结果文件: " + segPath, 3.0);
         return;
     }
-    report << "========== 文本分析报告 ==========\n\n";
-    report << "文件内容预览\n" << (fileContent.size() > 500 ? fileContent.substr(0,500)+"..." : fileContent) << "\n\n";
+    segFile << "========== 完整分词结果 ==========\n\n";
 
-    auto writeSeg = [&](const std::string& title, const std::string& content) {
-        if (!content.empty()) report << title << "\n" << content << "\n\n";
+    auto writeSeg = [&](const std::string& title, const std::string& content, bool enabled) {
+        if (!enabled || content.empty()) return;
+        segFile << title << "\n" << content << "\n\n";
     };
-    writeSeg("分词结果 混合 HMM", resultCutHMM);
-    writeSeg("分词结果 混合 无 HMM", resultCutNoHMM);
-    writeSeg("全模式分词", resultCutAll);
-    writeSeg("搜索引擎模式分词", resultCutForSearch);
-    writeSeg("HMM单独分词", resultCutHMMOnly);
-    writeSeg("小粒度分词", resultCutSmall);
 
-    report << "词性标注 停用词过滤" << (enableStopwordFilter ? "已开启" : "未开启") << "\n";
-    int shown = 0;
-    for (auto& p : tagResult) {
-        if (enableStopwordFilter && IsStopword(p.first)) continue;
-        report << p.first << "/" << p.second << "  ";
-        if (++shown >= 500) { report << "\n... 仅显示前500条"; break; }
+    writeSeg("混合模式 (启用 HMM)", fullCutHMM, enableHMM);
+    writeSeg("混合模式 (禁用 HMM)", fullCutNoHMM, true);
+    writeSeg("全模式", fullCutAll, enableCutAll);
+    writeSeg("搜索引擎模式", fullCutForSearch, enableCutForSearch);
+    writeSeg("HMM 单独模式", fullCutHMMOnly, enableCutHMM);
+    if (enableCutSmall && !fullCutSmall.empty()) {
+        segFile << "小粒度分词 (最大词长 " << smallWordMaxLen << ")\n" << fullCutSmall << "\n\n";
     }
-    report << "\n\n关键词 TF-IDF\n";
-    for (auto& kw : keywordResult) report << kw.word << " (" << kw.weight << ")  ";
-    report << "\n\n关键词 TextRank\n";
-    for (auto& kw : textrankResult) report << kw.word << " (" << kw.weight << ")  ";
-    report << "\n\n词频统计 TOP50\n";
-    for (size_t i = 0; i < std::min((size_t)50, wordFreq.size()); ++i)
-        report << wordFreq[i].first << "\t" << wordFreq[i].second << "\n";
-    report.close();
+    segFile.close();
 
+    // 2. 保存完整关键词结果
+    std::string kwPath = basePath + "_keywords.txt";
+    std::ofstream kwFile(kwPath);
+    if (!kwFile.is_open()) {
+        AddNotification("无法创建关键词文件: " + kwPath, 3.0);
+        return;
+    }
+    kwFile << "========== 关键词提取结果 ==========\n\n";
+    kwFile << "TF-IDF 关键词 (共 " << keywordResult.size() << " 个):\n";
+    for (const auto& kw : keywordResult) {
+        kwFile << kw.word << "    " << kw.weight << "\n";
+    }
+    kwFile << "\nTextRank 关键词 (共 " << textrankResult.size() << " 个):\n";
+    for (const auto& kw : textrankResult) {
+        kwFile << kw.word << "    " << kw.weight << "\n";
+    }
+    kwFile.close();
+
+    // 3. 词性标注 CSV
     std::string posCsv = basePath + "_pos.csv";
     std::ofstream csvPos(posCsv);
     if (csvPos.is_open()) {
         csvPos << "词语,词性\n";
-        for (auto& p : tagResult) {
-            if (enableStopwordFilter && IsStopword(p.first)) continue;
+        for (const auto& p : tagResultFull) {
+            if (enableStopwordFilter && stopwordsSet.find(p.first) != stopwordsSet.end()) continue;
             csvPos << p.first << "," << p.second << "\n";
         }
         csvPos.close();
     }
+
+    // 4. 词频统计 CSV
     std::string freqCsv = basePath + "_freq.csv";
     std::ofstream csvFreq(freqCsv);
     if (csvFreq.is_open()) {
         csvFreq << "词语,频次\n";
-        for (auto& p : wordFreq) csvFreq << p.first << "," << p.second << "\n";
+        for (const auto& p : wordFreqFull) {
+            csvFreq << p.first << "," << p.second << "\n";
+        }
         csvFreq.close();
     }
-    statusMessage = "结果已保存至: " + reportPath + " 及配套CSV文件";
+
+    AddNotification("结果已保存至: " + std::string(saveDir) + "/" + std::string(savePrefix) + "_segmentation.txt 及配套文件", 3.0);
 }
 
 static std::string Truncate(const std::string& s, size_t maxLen = 300) {
     if (s.length() <= maxLen) return s;
-    return s.substr(0, maxLen) + " ... 截断";
+    return s.substr(0, maxLen) + " ... (截断)";
 }
 
 static void SetupStyle() {
@@ -251,18 +482,18 @@ static void SetupStyle() {
     style.WindowRounding = 12.0f;
     style.FrameRounding = 8.0f;
     style.GrabRounding = 6.0f;
-    style.ScrollbarRounding = 12.0f;
+    style.ScrollbarRounding = 6.0f;
     style.WindowPadding = ImVec2(18, 18);
     style.FramePadding = ImVec2(10, 8);
     style.ItemSpacing = ImVec2(12, 10);
     style.IndentSpacing = 25.0f;
-    style.ScrollbarSize = 16.0f;
+    style.ScrollbarSize = 6.0f;
     style.WindowBorderSize = 1.0f;
     style.ChildBorderSize = 1.0f;
     style.PopupBorderSize = 1.0f;
     style.FrameBorderSize = 1.0f;
     style.TabBorderSize = 1.0f;
-    
+
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Button] = ImVec4(0.20f, 0.65f, 0.65f, 0.70f);
     colors[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.70f, 0.70f, 0.85f);
@@ -283,13 +514,13 @@ static void SetupStyle() {
 int main(int, char**) {
     glfwSetErrorCallback([](int error, const char* desc) { fprintf(stderr, "GLFW Error %d: %s\n", error, desc); });
     if (!glfwInit()) return 1;
-    
+
     GLFWmonitor* monitor = glfwGetPrimaryMonitor();
     float xscale, yscale;
     glfwGetMonitorContentScale(monitor, &xscale, &yscale);
     float scale = xscale;
     int windowW = (int)(1400 * scale), windowH = (int)(900 * scale);
-    
+
     const char* glsl_version = "#version 130";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
@@ -297,7 +528,7 @@ int main(int, char**) {
     if (!window) { glfwTerminate(); return 1; }
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
-    
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
@@ -307,38 +538,40 @@ int main(int, char**) {
     style.ScaleAllSizes(scale);
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init(glsl_version);
-    
+
     float fontSize = 22.0f * scale;
     io.Fonts->AddFontFromFileTTF("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", fontSize, nullptr, io.Fonts->GetGlyphRangesChineseFull());
-    
+
     RebuildEngines();
-    
+
+    bool lastHasResult = false;
+
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        
-        // 主窗口占满整个视口
+
+        UpdateNotifications();
+        DrawNotifications();
+
         ImGui::SetNextWindowPos(ImVec2(0, 0));
         ImGui::SetNextWindowSize(io.DisplaySize);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-        ImGui::Begin("MainWindow", nullptr, 
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | 
+        ImGui::Begin("MainWindow", nullptr,
+                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus);
         ImGui::PopStyleVar(2);
-        
-        // 左右分栏布局
+
         float leftWidth = 600.0f * scale;
         ImGui::Columns(2, "MainSplit", false);
         ImGui::SetColumnWidth(0, leftWidth);
-        
-        // ========== 左侧配置面板 ==========
+
+        /* 左侧配置面板 */
         ImGui::BeginChild("LeftPanel", ImVec2(0, 0), true);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 12));
-        
-        // 文件加载区域
+
         ImGui::Text("文件加载");
         ImGui::Separator();
         ImGui::InputText("路径", filePath, sizeof(filePath));
@@ -353,19 +586,19 @@ int main(int, char**) {
             if (in) {
                 std::stringstream ss; ss << in.rdbuf();
                 fileContent = ss.str();
+                fileContent = TrimTrailingWhitespace(fileContent);
                 fileLoaded = true;
-                statusMessage = "文件加载成功，大小: " + std::to_string(fileContent.size()) + " 字节";
+                AddNotification("文件加载成功，大小: " + std::to_string(fileContent.size()) + " 字节", 2.0);
             } else {
                 fileContent.clear();
                 fileLoaded = false;
-                statusMessage = "无法打开文件: " + std::string(filePath);
+                AddNotification("无法打开文件: " + std::string(filePath), 2.5);
             }
         }
         if (fileLoaded) {
             ImGui::TextWrapped("预览: %s", Truncate(fileContent, 400).c_str());
         }
-        
-        // 词典配置折叠区域
+
         if (ImGui::CollapsingHeader("词典与引擎配置", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::InputText("主词典", dictPath, sizeof(dictPath));
             ImGui::InputText("HMM 模型", modelPath, sizeof(modelPath));
@@ -374,153 +607,264 @@ int main(int, char**) {
             ImGui::InputText("停用词文件", stopWordsPath, sizeof(stopWordsPath));
             if (ImGui::Button("应用配置并重建引擎")) {
                 RebuildEngines();
-                hasResult = false;
+                {
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    tagResultFull.clear();
+                    wordFreqFull.clear();
+                    tagResultPreview.clear();
+                    wordFreqPreview.clear();
+                }
             }
         }
-        
-        // 分词选项
-        ImGui::Text("分词类型选择 可多选");
+
+        ImGui::Text("分词类型选择 - 可多选");
         ImGui::Separator();
         ImGui::Checkbox("混合 开启 HMM", &enableHMM);
         ImGui::SameLine(); ImGui::Checkbox("全模式", &enableCutAll);
         ImGui::Checkbox("搜索引擎模式", &enableCutForSearch);
-        ImGui::SameLine(); ImGui::Checkbox("HMM单独模式", &enableCutHMM);
+        ImGui::SameLine(); ImGui::Checkbox("HMM 单独模式", &enableCutHMM);
         ImGui::Checkbox("小粒度分词", &enableCutSmall);
         if (enableCutSmall) {
-            ImGui::SameLine(); ImGui::SliderInt("最大词长", &smallWordMaxLen, 2, 8);
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(340*scale);
+            ImGui::SliderInt("最大词长", &smallWordMaxLen, 1, 8);
         }
-        
+
         ImGui::Separator();
         ImGui::Text("词频统计基于");
         ImGui::Combo("##freqBase", &freqSegMethod, freqSegNames, 5);
         ImGui::Checkbox("停用词过滤 词频统计与词性标注", &enableStopwordFilter);
-        
+
         ImGui::Spacing();
+        // 禁用分析按钮如果正在处理
+        if (isProcessing) {
+            ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+            ImGui::PushStyleVar(ImGuiStyleVar_Alpha, 0.5f);
+        }
         if (ImGui::Button("开始完整分析", ImVec2(180*scale, 0))) {
             PerformAnalysis();
         }
         ImGui::SameLine();
-        if (ImGui::Button("保存结果 TXT+CSV", ImVec2(160*scale, 0))) {
+        if (ImGui::Button("保存结果 TXT + CSV", ImVec2(160*scale, 0))) {
             SaveResultsToFiles();
         }
-        ImGui::Checkbox("自动保存到预设路径", &saveToFile);
+        if (isProcessing) {
+            ImGui::PopItemFlag();
+            ImGui::PopStyleVar();
+            ImGui::SameLine(); ImGui::TextColored(ImVec4(0.8f,0.5f,0.2f,1.0f), "分析中...");
+        }
+        ImGui::Checkbox("设置路径", &saveToFile);
         if (saveToFile) {
             ImGui::InputText("目录", saveDir, sizeof(saveDir));
             ImGui::InputText("前缀", savePrefix, sizeof(savePrefix));
         }
-        
-        ImGui::Spacing();
-        ImGui::TextColored(ImVec4(0.3f,0.6f,0.3f,1.0f), "%s", statusMessage.c_str());
-        
+
         ImGui::PopStyleVar();
         ImGui::EndChild();
-        
         ImGui::NextColumn();
-        
-        // ========== 右侧结果面板 ==========
+
+        /* 右侧结果面板 */
         ImGui::BeginChild("RightPanel", ImVec2(0, 0), true);
+        bool hasResult = false;
+        {
+            std::lock_guard<std::mutex> lock(result_mutex);
+            hasResult = (!tagResultFull.empty() || !wordFreqFull.empty());
+        }
+        // 当新结果加载时重置分页页码
+        if (hasResult && !lastHasResult) {
+            tagCurrentPage = 0;
+            freqCurrentPage = 0;
+        }
+        lastHasResult = hasResult;
+
         if (hasResult && g_jieba) {
             if (ImGui::BeginTabBar("ResultTabs", ImGuiTabBarFlags_None)) {
                 // 分词结果标签页
                 if (ImGui::BeginTabItem("分词结果")) {
                     ImGui::BeginChild("SegResults", ImVec2(0, 0), false);
-                    if (enableHMM && !resultCutHMM.empty())
-                        ImGui::TextWrapped("混合 HMM\n%s", Truncate(resultCutHMM, 800).c_str());
-                    if (!resultCutNoHMM.empty())
-                        ImGui::TextWrapped("混合 无 HMM\n%s", Truncate(resultCutNoHMM, 800).c_str());
-                    if (enableCutAll && !resultCutAll.empty())
-                        ImGui::TextWrapped("全模式\n%s", Truncate(resultCutAll, 800).c_str());
-                    if (enableCutForSearch && !resultCutForSearch.empty())
-                        ImGui::TextWrapped("搜索引擎\n%s", Truncate(resultCutForSearch, 800).c_str());
-                    if (enableCutHMM && !resultCutHMMOnly.empty())
-                        ImGui::TextWrapped("HMM单独\n%s", Truncate(resultCutHMMOnly, 800).c_str());
-                    if (enableCutSmall && !resultCutSmall.empty())
-                        ImGui::TextWrapped("小粒度 最大词长 %d\n%s", smallWordMaxLen, Truncate(resultCutSmall, 800).c_str());
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, 12));
+                    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6, 8));
+
+                    auto ShowSegBlock = [&](const std::string& title, const std::string& content, bool enabled) {
+                        if (!enabled || content.empty()) return;
+                        ImGui::PushID(title.c_str());
+                        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 6.0f);
+                        ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+                        ImGui::BeginChild(("child_" + title).c_str(), ImVec2(0, ImGui::GetWindowHeight() / 4.0f), true, ImGuiWindowFlags_None);
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.2f, 0.6f, 0.6f, 1.0f));
+                        ImGui::Text("%s", title.c_str());
+                        ImGui::PopStyleColor();
+                        ImGui::Separator();
+                        ImGui::PushTextWrapPos(ImGui::GetContentRegionAvail().x);
+                        ImGui::TextWrapped("%s", content.c_str());
+                        ImGui::PopTextWrapPos();
+                        ImGui::Spacing(); ImGui::Spacing();
+                        ImGui::EndChild();
+                        ImGui::PopStyleVar(2);
+                        ImGui::PopStyleColor();
+                        ImGui::PopID();
+                        ImGui::Spacing();
+                    };
+
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    ShowSegBlock("混合模式 (启用 HMM)", resultCutHMM, enableHMM);
+                    ShowSegBlock("混合模式 (禁用 HMM)", resultCutNoHMM, true);
+                    ShowSegBlock("全模式", resultCutAll, enableCutAll);
+                    ShowSegBlock("搜索引擎模式", resultCutForSearch, enableCutForSearch);
+                    ShowSegBlock("HMM 单独模式", resultCutHMMOnly, enableCutHMM);
+                    if (enableCutSmall && !resultCutSmall.empty()) {
+                        std::string smallTitle = "小粒度分词 (最大词长 " + std::to_string(smallWordMaxLen) + ")";
+                        ShowSegBlock(smallTitle, resultCutSmall, true);
+                    }
+
+                    ImGui::PopStyleVar(2);
                     ImGui::EndChild();
                     ImGui::EndTabItem();
                 }
-                
+
                 // 关键词标签页
                 if (ImGui::BeginTabItem("关键词")) {
                     ImGui::BeginChild("Keywords", ImVec2(0, 0), false);
+                    float halfWidth = (ImGui::GetContentRegionAvail().x - 20.0f) / 2.0f;
+
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    ImGui::BeginChild("TfidfCol", ImVec2(halfWidth, 0), true);
                     ImGui::Text("TF-IDF");
                     ImGui::Separator();
-                    for (auto& kw : keywordResult)
-                        ImGui::Text("%s  %.4f", kw.word.c_str(), kw.weight);
-                    ImGui::Spacing();
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
+                    for (auto& kw : keywordResult) {
+                        ImGui::PushID(&kw);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.7f, 0.9f, 0.9f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+                        ImGui::Button(kw.word.c_str(), ImVec2(0, 0));
+                        ImGui::PopStyleColor(3);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("权重: %.4f", kw.weight);
+                        }
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(%.4f)", kw.weight);
+                        ImGui::PopID();
+                    }
+                    ImGui::PopStyleVar();
+                    ImGui::EndChild();
+                    ImGui::SameLine();
+                    ImGui::BeginChild("TextrankCol", ImVec2(halfWidth, 0), true);
                     ImGui::Text("TextRank");
                     ImGui::Separator();
-                    for (auto& kw : textrankResult)
-                        ImGui::Text("%s  %.4f", kw.word.c_str(), kw.weight);
+                    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6, 6));
+                    for (auto& kw : textrankResult) {
+                        ImGui::PushID(&kw);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.7f, 0.9f, 0.9f, 1.0f));
+                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 1.0f));
+                        ImGui::Button(kw.word.c_str(), ImVec2(0, 0));
+                        ImGui::PopStyleColor(3);
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("权重: %.4f", kw.weight);
+                        }
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("(%.4f)", kw.weight);
+                        ImGui::PopID();
+                    }
+                    ImGui::PopStyleVar();
+                    ImGui::EndChild();
                     ImGui::EndChild();
                     ImGui::EndTabItem();
                 }
-                
+
                 // 词性标注标签页
                 if (ImGui::BeginTabItem("词性标注")) {
-                    std::vector<std::pair<std::string, std::string>> filtered;
-                    for (auto& p : tagResult) if (!IsStopword(p.first)) filtered.push_back(p);
-                    int total = (int)filtered.size();
-                    int pages = (total + itemsPerPage - 1) / itemsPerPage;
-                    if (pages == 0) pages = 1;
-                    ImGui::Text("共 %d 条目 (停用词过滤%s)   第 %d / %d 页",
-                               total, enableStopwordFilter ? "已开启" : "未开启", tagCurrentPage+1, pages);
-                    ImGui::SameLine();
-                    if (ImGui::Button("上一页") && tagCurrentPage > 0) tagCurrentPage--;
-                    ImGui::SameLine();
-                    if (ImGui::Button("下一页") && tagCurrentPage < pages-1) tagCurrentPage++;
-                    if (ImGui::BeginTable("PosTable", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-                        ImGui::TableSetupColumn("词语"); ImGui::TableSetupColumn("词性"); ImGui::TableHeadersRow();
-                        int start = tagCurrentPage * itemsPerPage;
-                        int end = std::min(start + itemsPerPage, total);
-                        for (int i = start; i < end; ++i) {
-                            ImGui::TableNextRow();
-                            ImGui::TableSetColumnIndex(0); ImGui::Text("%s", filtered[i].first.c_str());
-                            ImGui::TableSetColumnIndex(1); ImGui::Text("%s", filtered[i].second.c_str());
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    int total = (int)tagResultPreview.size();
+                    if (total == 0 && !tagResultFull.empty()) {
+                        ImGui::Text("注：因停用词过滤，当前预览条目为空，但完整结果已保存");
+                    } else {
+                        int pageCount = (total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE;
+                        if (pageCount == 0) pageCount = 1;
+                        // 调整当前页不越界
+                        if (tagCurrentPage >= pageCount) tagCurrentPage = pageCount - 1;
+                        if (tagCurrentPage < 0) tagCurrentPage = 0;
+
+                        ImGui::Text("共 %d 条 (仅显示前 %zu 条)", total, PREVIEW_MAX_ITEMS);
+                        ImGui::SameLine(250.0f * scale);
+                        ImGui::Text("第 %d / %d 页", tagCurrentPage + 1, pageCount);
+                        ImGui::SameLine();
+                        if (ImGui::Button("上一页", ImVec2(80, 0))) {
+                            if (tagCurrentPage > 0) tagCurrentPage--;
                         }
-                        ImGui::EndTable();
+                        ImGui::SameLine();
+                        if (ImGui::Button("下一页", ImVec2(80, 0))) {
+                            if (tagCurrentPage < pageCount - 1) tagCurrentPage++;
+                        }
+
+                        int start = tagCurrentPage * ITEMS_PER_PAGE;
+                        int end = std::min(start + ITEMS_PER_PAGE, total);
+                        if (ImGui::BeginTable("PosTablePreview", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+                            ImGui::TableSetupColumn("词语"); ImGui::TableSetupColumn("词性"); ImGui::TableHeadersRow();
+                            for (int i = start; i < end; ++i) {
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); ImGui::Text("%s", tagResultPreview[i].first.c_str());
+                                ImGui::TableSetColumnIndex(1); ImGui::Text("%s", tagResultPreview[i].second.c_str());
+                            }
+                            ImGui::EndTable();
+                        }
                     }
                     ImGui::EndTabItem();
                 }
-                
+
                 // 词频统计标签页
                 if (ImGui::BeginTabItem("词频统计")) {
-                    int total = (int)wordFreq.size();
-                    int pages = (total + itemsPerPage - 1) / itemsPerPage;
-                    if (pages == 0) pages = 1;
-                    ImGui::Text("基于 %s , 共 %d 条 (已过滤停用词)   第 %d / %d 页",
-                               freqSegNames[freqSegMethod], total, freqCurrentPage+1, pages);
-                    ImGui::SameLine();
-                    if (ImGui::Button("上页") && freqCurrentPage > 0) freqCurrentPage--;
-                    ImGui::SameLine();
-                    if (ImGui::Button("下页") && freqCurrentPage < pages-1) freqCurrentPage++;
-                    if (ImGui::BeginTable("FreqTable", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
-                        ImGui::TableSetupColumn("词语"); ImGui::TableSetupColumn("频次"); ImGui::TableHeadersRow();
-                        int start = freqCurrentPage * itemsPerPage;
-                        int end = std::min(start + itemsPerPage, total);
-                        for (int i = start; i < end; ++i) {
-                            ImGui::TableNextRow();
-                            ImGui::TableSetColumnIndex(0); ImGui::Text("%s", wordFreq[i].first.c_str());
-                            ImGui::TableSetColumnIndex(1); ImGui::Text("%d", wordFreq[i].second);
+                    std::lock_guard<std::mutex> lock(result_mutex);
+                    int total = (int)wordFreqPreview.size();
+                    if (total == 0 && !wordFreqFull.empty()) {
+                        ImGui::Text("注：词频统计预览为空，但完整结果已保存");
+                    } else {
+                        int pageCount = (total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE;
+                        if (pageCount == 0) pageCount = 1;
+                        if (freqCurrentPage >= pageCount) freqCurrentPage = pageCount - 1;
+                        if (freqCurrentPage < 0) freqCurrentPage = 0;
+
+                        ImGui::Text("共 %d 条 (仅显示前 %zu 条)", total, PREVIEW_MAX_ITEMS);
+                        ImGui::SameLine(250.0f * scale);
+                        ImGui::Text("第 %d / %d 页", freqCurrentPage + 1, pageCount);
+                        ImGui::SameLine();
+                        if (ImGui::Button("上页", ImVec2(80, 0))) {
+                            if (freqCurrentPage > 0) freqCurrentPage--;
                         }
-                        ImGui::EndTable();
+                        ImGui::SameLine();
+                        if (ImGui::Button("下页", ImVec2(80, 0))) {
+                            if (freqCurrentPage < pageCount - 1) freqCurrentPage++;
+                        }
+
+                        int start = freqCurrentPage * ITEMS_PER_PAGE;
+                        int end = std::min(start + ITEMS_PER_PAGE, total);
+                        if (ImGui::BeginTable("FreqTablePreview", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg)) {
+                            ImGui::TableSetupColumn("词语"); ImGui::TableSetupColumn("频次"); ImGui::TableHeadersRow();
+                            for (int i = start; i < end; ++i) {
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0); ImGui::Text("%s", wordFreqPreview[i].first.c_str());
+                                ImGui::TableSetColumnIndex(1); ImGui::Text("%d", wordFreqPreview[i].second);
+                            }
+                            ImGui::EndTable();
+                        }
                     }
                     ImGui::EndTabItem();
                 }
-                
+
                 ImGui::EndTabBar();
             }
         } else if (!hasResult && fileLoaded) {
-            ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "点击「开始完整分析」以查看结果");
+            ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "点击\"开始完整分析\"以查看结果 (预览限制前%zu条/词性/词频)", PREVIEW_MAX_ITEMS);
         } else if (!fileLoaded) {
             ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请先加载一个文本文件");
         }
         ImGui::EndChild();
-        
+
         ImGui::Columns(1);
         ImGui::End();
-        
-        // 文件对话框
+
         if (ImGuiFileDialog::Instance()->Display("ChooseFile")) {
             if (ImGuiFileDialog::Instance()->IsOk()) {
                 std::string sel = ImGuiFileDialog::Instance()->GetFilePathName();
@@ -529,17 +873,18 @@ int main(int, char**) {
                 if (in) {
                     std::stringstream ss; ss << in.rdbuf();
                     fileContent = ss.str();
+                    fileContent = TrimTrailingWhitespace(fileContent);
                     fileLoaded = true;
-                    statusMessage = "文件加载成功";
+                    AddNotification("文件加载成功", 1.5);
                 } else {
                     fileContent.clear();
                     fileLoaded = false;
-                    statusMessage = "加载失败";
+                    AddNotification("加载失败", 1.5);
                 }
             }
             ImGuiFileDialog::Instance()->Close();
         }
-        
+
         ImGui::Render();
         int fbW, fbH; glfwGetFramebufferSize(window, &fbW, &fbH);
         glViewport(0, 0, fbW, fbH);
@@ -548,7 +893,10 @@ int main(int, char**) {
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         glfwSwapBuffers(window);
     }
-    
+
+    // 等待后台线程结束
+    if (analysisThread.joinable()) analysisThread.join();
+
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
