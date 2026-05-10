@@ -1,3 +1,11 @@
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <vector>
 #include <GLFW/glfw3.h>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
@@ -5,22 +13,8 @@
 #include "ImGuiFileDialog.h"
 #include "implot.h"
 
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <vector>
-#include <algorithm>
-#include <cctype>
-#include <chrono>
-#include <thread>
-#include <mutex>
-#include <atomic>
-#include <iomanip>
-#include <filesystem>
-#include <unordered_map>
-
 /* 通知系统 */
+
 struct Notification {
     std::string message;
     double startTime;
@@ -28,11 +22,16 @@ struct Notification {
     float alpha;
 };
 static std::vector<Notification> notifications;
+// 生产消息的线程：可能会调用 AddNotification 往里面添加新的通知
+// 渲染线程：可能会调用 UpdateNotifications 来更新现有通知的状态（如 alpha）或剔除过期的通知
+// 引入 std::mutex 锁来保证多线程环境下对共享资源 notifications 的访问安全
 static std::mutex notifications_mutex;
 
-static double GetCurrentTime() {
-    return glfwGetTime();
-}
+const float paddingX = 20.0f, paddingY = 12.0f, margin = 15.0f;
+const float windowWidth = 500.0f, wrapWidth = windowWidth - 2 * paddingX;
+float cumulativeHeight, windowHeight;
+
+static double GetCurrentTime() { return glfwGetTime(); }
 
 static void AddNotification(const std::string& msg, double duration = 3.0) {
     std::lock_guard<std::mutex> lock(notifications_mutex);
@@ -46,17 +45,13 @@ static void AddNotification(const std::string& msg, double duration = 3.0) {
 
 static void UpdateNotifications() {
     std::lock_guard<std::mutex> lock(notifications_mutex);
-    double now = GetCurrentTime();
     for (auto it = notifications.begin(); it != notifications.end();) {
-        double elapsed = now - it->startTime;
-        if (elapsed >= it->duration) {
-            it = notifications.erase(it);
-        } else {
-            if (elapsed > it->duration - 0.5) {
+        double elapsed = GetCurrentTime() - it->startTime;
+        if (elapsed >= it->duration) it = notifications.erase(it);
+        else {
+            if (elapsed > it->duration - 0.5) 
                 it->alpha = 1.0f - static_cast<float>((elapsed - (it->duration - 0.5)) / 0.5);
-            } else {
-                it->alpha = 1.0f;
-            }
+            // else it->alpha = 1.0f;
             ++it;
         }
     }
@@ -66,16 +61,10 @@ static void DrawNotifications() {
     std::lock_guard<std::mutex> lock(notifications_mutex);
     if (notifications.empty()) return;
     ImGuiIO& io = ImGui::GetIO();
-    float paddingX = 20.0f;
-    float paddingY = 12.0f;
-    float margin = 15.0f;
-    float maxWidth = 500.0f;
-    float wrapWidth = maxWidth - 2 * paddingX;
 
     float cumulativeHeight = 0.0f;
     for (auto it = notifications.rbegin(); it != notifications.rend(); ++it) {
         ImVec2 textSize = ImGui::CalcTextSize(it->message.c_str(), nullptr, false, wrapWidth);
-        float windowWidth = maxWidth;
         float windowHeight = textSize.y + 2 * paddingY;
         ImVec2 windowPos = ImVec2(io.DisplaySize.x - windowWidth - margin,
                                   io.DisplaySize.y - margin - cumulativeHeight - windowHeight);
@@ -108,22 +97,21 @@ static void DrawNotifications() {
     }
 }
 
-/* 词频数据结构 */
+// 词频数据结构
 struct WordFreqRow {
     std::string word;
     int freq;
 };
-
-static std::vector<WordFreqRow> rows;          // 原始数据（已加载）
+static std::vector<WordFreqRow> rows;          // 原始数据
 static std::vector<WordFreqRow> displayRows;   // 经过排序和 TopK 筛选后用于绘图的子集
 static std::string currentFilePath;
-static int loadLimit = 1000;                   // 读取前N行
+static int loadLimit = 1000;                   // 读取前 N 行
 static const int MAX_LOAD_LIMIT = 5000;        // 最大读取行数
 static bool skipHeader = false;
 static bool dataLoaded = false;
 
 // 图表控制
-static int topK = 30;                          // 显示频数最高的前K个词
+static int topK = 30;                          // 显示频数最高的前 K 个词
 static const int MAX_TOP_K = 100;
 static int sortOrder = 0;                      // 0: 按频数降序, 1: 按频数升序, 2: 按词字母顺序
 static const char* sortNames[] = { "频数降序", "频数升序", "词字母顺序" };
@@ -132,6 +120,7 @@ static const char* chartNames[] = { "垂直柱状图", "水平柱状图", "饼�
 static bool autoFit = true;                    // 自动调整轴范围
 
 /* 辅助函数 */
+
 static std::string Trim(const std::string& str) {
     size_t first = str.find_first_not_of(" \t\n\r\f\v");
     if (first == std::string::npos) return "";
@@ -141,48 +130,34 @@ static std::string Trim(const std::string& str) {
 
 // 简单 CSV 解析 (支持引号包裹字段)
 static bool ParseCSVLine(const std::string& line, std::string& word, int& freq) {
-    if (line.empty()) return false;
-    std::vector<std::string> fields;
-    std::stringstream ss(line);
-    std::string field;
-    bool inQuotes = false;
-    for (char c : line) {
-        if (c == '"') {
-            inQuotes = !inQuotes;
-        } else if (c == ',' && !inQuotes) {
-            fields.push_back(Trim(field));
-            field.clear();
-        } else {
-            field.push_back(c);
+        if (line.empty()) return false;
+        std::vector<std::string> fields;
+        std::stringstream ss(line);
+        std::string field;
+        bool inQuotes = false;
+        for (char c : line) {
+            if (c == '"') inQuotes = !inQuotes;
+            else if (c == ',' && !inQuotes) {
+                fields.push_back(Trim(field));
+                field.clear();
+            } else field.push_back(c);
         }
-    }
-    fields.push_back(Trim(field));
-    if (fields.size() != 2) return false;
-
-    word = fields[0];
-    if (word.empty()) return false;
-
-    std::string freqStr = fields[1];
-    if (freqStr.empty()) return false;
-    try {
-        freq = std::stoi(freqStr);
-    } catch (...) {
-        return false;
-    }
-    if (freq < 0) freq = 0;
-    return true;
+        fields.push_back(Trim(field));
+        if (fields.size() != 2) return false;
+        word = fields[0];
+        if (word.empty()) return false;
+        try { freq = std::stoi(fields[1]); } catch(...) { return false; }
+        if (freq < 0) freq = 0;
+        return true;
 }
 
 // 加载 CSV 文件
 static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::vector<WordFreqRow>& outRows) {
     std::ifstream file(path);
     if (!file.is_open()) return false;
-
     outRows.clear();
     std::string line;
-    int lineNum = 0;
-    int loadedCount = 0;
-    int skippedCount = 0;
+    int lineNum = 0, loadedCount = 0, skippedCount = 0;
 
     if (headerSkip) {
         if (!std::getline(file, line)) {
@@ -200,56 +175,41 @@ static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::
         if (ParseCSVLine(line, word, freq)) {
             outRows.push_back({word, freq});
             loadedCount++;
-        } else {
-            skippedCount++;
-        }
+        } else skippedCount++;
     }
     file.close();
 
     if (skippedCount > 0) {
         AddNotification("已加载 " + std::to_string(loadedCount) + " 行，跳过 " + std::to_string(skippedCount) + " 行（格式错误）", 3.0);
-    } else {
-        AddNotification("成功加载 " + std::to_string(loadedCount) + " 行", 2.0);
-    }
+    } else AddNotification("成功加载 " + std::to_string(loadedCount) + " 行", 2.0);
     return loadedCount > 0;
 }
 
-// 根据排序方式和 TopK 更新用于绘图的displayRows
+// 根据排序方式和 TopK 更新用于绘图的 displayRows
 static void UpdateDisplayRows() {
-    if (!dataLoaded || rows.empty()) {
-        displayRows.clear();
-        return;
-    }
-
-    // 复制原始数据
-    displayRows = rows;
-
+    if (!dataLoaded || rows.empty()) { displayRows.clear(); return; }
+    displayRows = rows;    // 复制原始数据
     // 排序
-    if (sortOrder == 0) { // 频数降序
-        std::sort(displayRows.begin(), displayRows.end(),
-                  [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq > b.freq; });
-    } else if (sortOrder == 1) { // 频数升序
-        std::sort(displayRows.begin(), displayRows.end(),
-                  [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq < b.freq; });
-    } else if (sortOrder == 2) { // 词字母顺序
-        std::sort(displayRows.begin(), displayRows.end(),
-                  [](const WordFreqRow& a, const WordFreqRow& b) { return a.word < b.word; });
+    switch (sortOrder) {
+        case 0:
+            std::sort(displayRows.begin(), displayRows.end(),
+                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq > b.freq; });
+            break;
+        case 1:
+            std::sort(displayRows.begin(), displayRows.end(),
+                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq < b.freq; });
+            break;
+        default:
+            std::sort(displayRows.begin(), displayRows.end(),
+                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.word < b.word; });
     }
-
     // 截取前 topK 个
-    if ((int)displayRows.size() > topK) {
-        displayRows.resize(topK);
-    }
-
-    // 如果饼图数据全部为 0，避免除以零
+    if ((int)displayRows.size() > topK) displayRows.resize(topK);
 }
 
 /* 绘图函数 (使用 ImPlot) */
 static void DrawVerticalBarChart() {
-    if (displayRows.empty()) {
-        ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0");
-        return;
-    }
+    if (displayRows.empty()) { ImGui::Text("没有数据"); return; }
 
     std::vector<double> xs(displayRows.size());
     std::vector<double> freqs;
@@ -273,17 +233,13 @@ static void DrawVerticalBarChart() {
             ImPlot::SetupAxisLimits(ImAxis_Y1, 0, maxFreq * 1.05, ImPlotCond_Always);
         }
 
-        // 使用相同类型 double
         ImPlot::PlotBars("频数", xs.data(), freqs.data(), (int)freqs.size(), 0.8);
         ImPlot::EndPlot();
     }
 }
 
 static void DrawHorizontalBarChart() {
-    if (displayRows.empty()) {
-        ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0");
-        return;
-    }
+    if (displayRows.empty()) { ImGui::Text("没有数据"); return; }
 
     std::vector<double> ys(displayRows.size());
     std::vector<double> freqs;
@@ -316,10 +272,7 @@ static void DrawHorizontalBarChart() {
 }
 
 static void DrawPieChart() {
-    if (displayRows.empty()) {
-        ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0");
-        return;
-    }
+    if (displayRows.empty()) { ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0"); return; }
 
     // 准备饼图数据: 标签和数值
     std::vector<const char*> labels;
@@ -352,10 +305,7 @@ static void DrawPieChart() {
 }
 
 static void DrawLineChart() {
-    if (displayRows.empty()) {
-        ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0");
-        return;
-    }
+    if (displayRows.empty()) { ImGui::Text("没有数据可显示，请先加载文件并确保 TopK > 0"); return; }
 
     std::vector<double> xs(displayRows.size());
     std::vector<double> freqs;
@@ -390,6 +340,8 @@ static void DrawLineChart() {
         ImPlot::EndPlot();
     }
 }
+
+/*界面样式*/
 
 static void SetupStyle() {
     ImGui::StyleColorsLight();
@@ -440,7 +392,7 @@ int main(int, char**) {
     const char* glsl_version = "#version 130";
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
-    GLFWwindow* window = glfwCreateWindow(windowW, windowH, "词频可视化工具 - ImPlot图表", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(windowW, windowH, "词频可视化工具", nullptr, nullptr);
     if (!window) {
         glfwTerminate();
         return 1;
@@ -490,7 +442,7 @@ int main(int, char**) {
         ImGui::Columns(2, "MainSplit", false);
         ImGui::SetColumnWidth(0, leftWidth);
 
-        /* 左侧控制面板 */
+        // 左侧控制面板
         ImGui::BeginChild("LeftPanel", ImVec2(0, 0), true);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 12));
 
@@ -525,9 +477,7 @@ int main(int, char**) {
                     rows.clear();
                     displayRows.clear();
                 }
-            } else {
-                AddNotification("请先选择文件", 2.0);
-            }
+            } else AddNotification("请先选择文件", 2.0);
         }
 
         if (dataLoaded) {
@@ -552,9 +502,7 @@ int main(int, char**) {
             if (dataLoaded && !rows.empty()) {
                 UpdateDisplayRows();
                 AddNotification("图表已刷新", 1.2);
-            } else {
-                AddNotification("请先加载数据", 1.5);
-            }
+            } else AddNotification("请先加载数据", 1.5);
         }
 
         // 简要说明
@@ -566,7 +514,7 @@ int main(int, char**) {
         ImGui::EndChild();
         ImGui::NextColumn();
 
-        /* 右侧图表区域 */
+        // 右侧图表区域
         ImGui::BeginChild("RightPanel", ImVec2(0, 0), true);
         if (dataLoaded && !rows.empty()) {
             // 根据选择的图表类型绘制
@@ -579,9 +527,7 @@ int main(int, char**) {
             }
         } else if (dataLoaded && rows.empty()) {
             ImGui::TextColored(ImVec4(0.8f, 0.4f, 0.2f, 1.0f), "当前数据为空，请重新加载文件");
-        } else {
-            ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "请通过左侧面板加载词频 CSV 文件");
-        }
+        } else ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "请通过左侧面板加载词频 CSV 文件");
         ImGui::EndChild();
 
         ImGui::Columns(1);

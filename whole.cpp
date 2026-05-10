@@ -768,7 +768,7 @@ namespace WordChart {
         int freq;
     };
     static std::vector<WordFreqRow> rows;          // 原始数据
-    static std::vector<WordFreqRow> displayRows;   // 排序 + TopK后的子集
+    static std::vector<WordFreqRow> displayRows;   // 排序 + TopK 后的子集
     static std::string currentFilePath;
     static int loadLimit = 1000;
     static const int MAX_LOAD_LIMIT = 5000;
