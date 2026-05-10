@@ -1,25 +1,20 @@
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 #include <GLFW/glfw3.h>
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 #include "ImGuiFileDialog.h"
 
-#include <iostream>
-#include <fstream>
-#include <sstream>
-#include <string>
-#include <vector>
-#include <algorithm>
-#include <cctype>
-#include <chrono>
-#include <thread>
-#include <mutex>
-#include <atomic>
-#include <iomanip>
-#include <filesystem>
-#include <unordered_map>
-
 /* 通知系统 */
+
 struct Notification {
     std::string message;
     double startTime;
@@ -27,11 +22,16 @@ struct Notification {
     float alpha;
 };
 static std::vector<Notification> notifications;
+// 生产消息的线程：可能会调用 AddNotification 往里面添加新的通知
+// 渲染线程：可能会调用 UpdateNotifications 来更新现有通知的状态（如 alpha）或剔除过期的通知
+// 引入 std::mutex 锁来保证多线程环境下对共享资源 g_notifications 的访问安全
 static std::mutex notifications_mutex;
 
-static double GetCurrentTime() {
-    return glfwGetTime();
-}
+const float paddingX = 20.0f, paddingY = 12.0f, margin = 15.0f;
+const float windowWidth = 500.0f, wrapWidth = windowWidth - 2 * paddingX;
+float cumulativeHeight, windowHeight;
+
+static double GetCurrentTime() { return glfwGetTime(); }
 
 static void AddNotification(const std::string& msg, double duration = 3.0) {
     std::lock_guard<std::mutex> lock(notifications_mutex);
@@ -45,17 +45,13 @@ static void AddNotification(const std::string& msg, double duration = 3.0) {
 
 static void UpdateNotifications() {
     std::lock_guard<std::mutex> lock(notifications_mutex);
-    double now = GetCurrentTime();
-    for (auto it = notifications.begin(); it != notifications.end(); ) {
-        double elapsed = now - it->startTime;
-        if (elapsed >= it->duration) {
-            it = notifications.erase(it);
-        } else {
-            if (elapsed > it->duration - 0.5) {
+    for (auto it = notifications.begin(); it != notifications.end();) {
+        double elapsed = GetCurrentTime() - it->startTime;
+        if (elapsed >= it->duration) it = notifications.erase(it);
+        else {
+            if (elapsed > it->duration - 0.5) 
                 it->alpha = 1.0f - static_cast<float>((elapsed - (it->duration - 0.5)) / 0.5);
-            } else {
-                it->alpha = 1.0f;
-            }
+            // else it->alpha = 1.0f;
             ++it;
         }
     }
@@ -65,19 +61,12 @@ static void DrawNotifications() {
     std::lock_guard<std::mutex> lock(notifications_mutex);
     if (notifications.empty()) return;
     ImGuiIO& io = ImGui::GetIO();
-    float paddingX = 20.0f;
-    float paddingY = 12.0f;
-    float margin = 15.0f;
-    float maxWidth = 500.0f;          // 固定窗口最大宽度
-    float wrapWidth = maxWidth - 2 * paddingX;   // 文本换行宽度
 
     float cumulativeHeight = 0.0f;
     for (auto it = notifications.rbegin(); it != notifications.rend(); ++it) {
         // 计算在固定宽度下换行后的文本尺寸
         ImVec2 textSize = ImGui::CalcTextSize(it->message.c_str(), nullptr, false, wrapWidth);
-        float windowWidth = maxWidth;
         float windowHeight = textSize.y + 2 * paddingY;
-
         // 定位窗口：从右下角向上叠加
         ImVec2 windowPos = ImVec2(io.DisplaySize.x - windowWidth - margin,
                                   io.DisplaySize.y - margin - cumulativeHeight - windowHeight);
@@ -89,14 +78,12 @@ static void DrawNotifications() {
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, it->alpha);
         ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(1.0f, 0.97f, 0.85f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.2f, 0.3f, 0.3f, 1.0f));
-
         // 创建窗口，不显示标题栏、不可调整大小等
         ImGui::Begin(("##notif_" + std::to_string(std::distance(notifications.rbegin(), it))).c_str(),
                      nullptr,
                      ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoFocusOnAppearing |
                      ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoScrollbar);
-
         // 内边距：手动设置光标位置留出 padding
         ImGui::SetCursorPosX(paddingX);
         ImGui::SetCursorPosY(paddingY);
@@ -109,66 +96,67 @@ static void DrawNotifications() {
         ImGui::PopStyleColor(2);
         ImGui::PopStyleVar(3);
 
-        cumulativeHeight += windowHeight + 10.0f;   // 10px为通知之间间距
+        cumulativeHeight += windowHeight + 10.0f;   // 10px 为通知之间间距
     }
 }
 
-/* 词频数据结构 */
+// 词频数据结构
 struct WordFreqRow {
     std::string word;
     int freq;
 };
-
 static std::vector<WordFreqRow> rows;               // 当前表格数据
 static std::string currentFilePath;                 // 当前加载的文件路径
 static int loadLimit = 1000;                        // 用户指定的读取行数
 static const int MAX_LOAD_LIMIT = 5000;             // 硬性最大行数限制
 static bool skipHeader = false;                     // 是否跳过第一行标题
 static bool dataLoaded = false;                     // 是否已加载数据
-
 // 排序状态
 static int sortColumn = -1;
 static bool sortAscending = true;
-
 // 选中行索引（用于删除等操作）
 static int selectedRow = -1;
 static bool needUpdateSelection = false;            // 数据变化后清除选中状态
-
-// 合并操作的两个词（使用字符串，通过下拉框选择，同时维护下拉索引以便同步GUI）
+// 合并操作的两个词
 static std::string mergeTargetWord;
 static std::string mergeSourceWord;
 static int mergeTargetIdx = 0;   // 用于左侧 Combo 显示
 static int mergeSourceIdx = 1;   // 用于左侧 Combo 显示
-
 // 保存目录与文件名
 static char saveFileName[256] = "merged_result.csv";
 static char saveDir[256] = "./";
 
 /* 辅助函数 */
+
+// 去除字符串的首尾空白
+const char* whitespace = " \t\n\r\f\v";
 static std::string Trim(const std::string& str) {
-    size_t first = str.find_first_not_of(" \t\n\r\f\v");
+    size_t first = str.find_first_not_of(whitespace);
+    // 额外手动检查开头是否有全角空格
+    while (first != std::string::npos && str.substr(first, 3) == "\xE3\x80\x80") {
+        first += 3;
+        first = str.find_first_not_of(whitespace, first);
+    }
     if (first == std::string::npos) return "";
-    size_t last = str.find_last_not_of(" \t\n\r\f\v");
+    size_t last = str.find_last_not_of(whitespace);
+    // 额外手动检查结尾是否有全角空格
+    while (last != std::string::npos && last >= 2 && str.substr(last - 2, 3) == "\xE3\x80\x80") {
+        last -= 3;
+        last = str.find_last_not_of(whitespace, last);
+    }
     return str.substr(first, last - first + 1);
 }
 
-// 移除所有控制字符、空白字符（包括空格、制表、换行等）
+// 移除所有不可见字符 (ASCII 控制字符等)
 static std::string RemoveAllInvisibleChars(const std::string& str) {
     std::string result;
-    for (unsigned char c : str) {
-        // 保留可打印字符（ASCII 32-126）以及扩展 ASCII（>=128，如中文）
-        if (c >= 32 && c != 127) {
-            result.push_back(c);
-        }
-    }
+    for (unsigned char c : str) if (c >= 32 && c != 127) result.push_back(c);
     return result;
 }
 
-// 检查字符串是否只包含不可见字符（用于判断空行）
+// 检查字符串是否只包含不可见字符
 static bool IsInvisibleOnly(const std::string& str) {
-    for (unsigned char c : str) {
-        if (c >= 32 && c != 127) return false;
-    }
+    for (unsigned char c : str) if (c >= 32 && c != 127) return false;
     return true;
 }
 
@@ -181,32 +169,18 @@ static bool ParseCSVLineStrict(const std::string& line, std::string& word, int& 
     std::string field;
     bool inQuotes = false;
     for (char c : line) {
-        if (c == '"') {
-            inQuotes = !inQuotes;
-        } else if (c == ',' && !inQuotes) {
+        if (c == '"') inQuotes = !inQuotes;
+        else if (c == ',' && !inQuotes) {
             fields.push_back(Trim(field));
             field.clear();
-        } else {
-            field.push_back(c);
-        }
+        } else field.push_back(c);
     }
     fields.push_back(Trim(field));
-    
     if (fields.size() != 2) return false;
-    
     word = fields[0];
     if (word.empty()) return false;
-    
-    std::string freqStr = fields[1];
-    if (freqStr.empty()) return false;
-    
-    try {
-        freq = std::stoi(freqStr);
-    } catch (...) {
-        return false;
-    }
+    try { freq = std::stoi(fields[1]); } catch(...) { return false; }
     if (freq < 0) freq = 0;
-    
     return true;
 }
 
@@ -253,13 +227,9 @@ static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::
     if (skippedCount > 0) {
         std::string msg = "加载完成：共加载 " + std::to_string(loadedCount) + " 行，跳过 " +
                           std::to_string(skippedCount) + " 行（格式错误或字段数不为2）";
-        if (!firstSkippedLine.empty()) {
-            msg += "，例如：" + firstSkippedLine;
-        }
+        if (!firstSkippedLine.empty()) msg += "，例如：" + firstSkippedLine;
         AddNotification(msg, 4.0);
-    } else {
-        AddNotification("成功加载 " + std::to_string(loadedCount) + " 行", 2.5);
-    }
+    } else AddNotification("成功加载 " + std::to_string(loadedCount) + " 行", 2.5);
     
     return loadedCount > 0;
 }
@@ -268,9 +238,7 @@ static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::
 static bool SaveCSV(const std::string& path, const std::vector<WordFreqRow>& data) {
     std::ofstream file(path);
     if (!file.is_open()) return false;
-    for (const auto& row : data) {
-        file << row.word << "," << row.freq << "\n";
-    }
+    for (const auto& row : data) file << row.word << "," << row.freq << "\n";
     file.close();
     return true;
 }
@@ -283,16 +251,12 @@ static void DeleteEmptyRowsExtended() {
         if (IsInvisibleOnly(it->word)) {
             it = rows.erase(it);
             removed++;
-        } else {
-            ++it;
-        }
+        } else ++it;
     }
     if (removed > 0) {
         AddNotification("已删除 " + std::to_string(removed) + " 个空行或全不可见字符行", 2.0);
         needUpdateSelection = true;
-    } else {
-        AddNotification("没有检测到空行或全不可见字符行", 1.5);
-    }
+    } else AddNotification("没有检测到空行或全不可见字符行", 1.5);
 }
 
 // 深度清洗所有词中的不可见字符，清洗后如果词为空则删除该行
@@ -318,22 +282,16 @@ static void CleanAllInvisibleChars() {
                           " 个词的不可见字符，删除了 " + std::to_string(removedCount) + " 个变为空的行。";
         AddNotification(msg, 3.0);
         needUpdateSelection = true;
-    } else {
-        AddNotification("没有发现需要清洗的不可见字符", 1.5);
-    }
+    } else AddNotification("没有发现需要清洗的不可见字符", 1.5);
 }
 
 // 合并相同词的行（合并频数）
 static void MergeDuplicateWords() {
     std::unordered_map<std::string, int> freqMap;
-    for (const auto& row : rows) {
-        freqMap[row.word] += row.freq;
-    }
+    for (const auto& row : rows) freqMap[row.word] += row.freq;
     size_t oldSize = rows.size();
     rows.clear();
-    for (const auto& pair : freqMap) {
-        rows.push_back({pair.first, pair.second});
-    }
+    for (const auto& pair : freqMap) rows.push_back({pair.first, pair.second});
     // 按频数降序，频数相同时按词字母序
     std::sort(rows.begin(), rows.end(), [](const WordFreqRow& a, const WordFreqRow& b) {
         if (a.freq != b.freq) return a.freq > b.freq;
@@ -384,9 +342,7 @@ static void DeleteSelectedRow() {
         AddNotification("已删除选中的行", 2.0);
         selectedRow = -1;
         needUpdateSelection = true;
-    } else {
-        AddNotification("没有选中任何行或选中无效", 1.5);
-    }
+    } else AddNotification("没有选中任何行或选中无效", 1.5);
 }
 
 // 添加新行
@@ -398,17 +354,10 @@ static void AddNewRow() {
 
 // 排序比较函数（频数相同时按词排序）
 static bool CompareRows(const WordFreqRow& a, const WordFreqRow& b) {
-    if (sortColumn == 0) { // 词列
-        if (sortAscending) return a.word < b.word;
-        else return a.word > b.word;
-    } else if (sortColumn == 1) { // 频数列
-        if (a.freq != b.freq) {
-            if (sortAscending) return a.freq < b.freq;
-            else return a.freq > b.freq;
-        } else {
-            // 频数相同时按词排序，保证稳定且确定
-            return a.word < b.word;
-        }
+    if (sortColumn == 0) return sortAscending ? a.word < b.word : a.word > b.word;
+    else {
+        if (a.freq != b.freq) return sortAscending ? a.freq < b.freq : a.freq > b.freq;
+        return a.word < b.word;
     }
     return false;
 }
@@ -453,6 +402,8 @@ static void SyncMergeDropdownIndices() {
     if (mergeTargetIdx >= (int)rows.size()) mergeTargetIdx = 0;
     if (mergeSourceIdx >= (int)rows.size()) mergeSourceIdx = (rows.size() > 1) ? 1 : 0;
 }
+
+/* 界面样式 */
 
 static void SetupStyle() {
     ImGui::StyleColorsLight();
@@ -553,7 +504,7 @@ int main(int, char**) {
         ImGui::Columns(2, "MainSplit", false);
         ImGui::SetColumnWidth(0, leftWidth);
 
-        /* 左侧控制面板 */
+        // 左侧控制面板
         ImGui::BeginChild("LeftPanel", ImVec2(0, 0), true);
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(10, 12));
 
@@ -597,14 +548,10 @@ int main(int, char**) {
                     dataLoaded = false;
                     rows.clear();
                 }
-            } else {
-                AddNotification("请先选择文件", 2.0);
-            }
+            } else  AddNotification("请先选择文件", 2.0);
         }
 
-        if (dataLoaded) {
-            ImGui::TextColored(ImVec4(0.2f, 0.6f, 0.2f, 1.0f), "已加载: %zu 行", rows.size());
-        }
+        if (dataLoaded) ImGui::TextColored(ImVec4(0.2f, 0.6f, 0.2f, 1.0f), "已加载: %zu 行", rows.size());
 
         ImGui::Spacing();
         ImGui::Text("数据清洗与合并");
@@ -664,9 +611,7 @@ int main(int, char**) {
                     AddNotification("请确保目标词和源词都已选择", 2.0);
                 }
             }
-        } else {
-            ImGui::TextDisabled("无数据，请先加载文件");
-        }
+        } else ImGui::TextDisabled("无数据，请先加载文件");
 
         ImGui::Spacing();
         ImGui::Text("行操作与保存");
@@ -693,16 +638,14 @@ int main(int, char**) {
                 } else {
                     AddNotification("保存失败，请检查目录权限", 3.0);
                 }
-            } else {
-                AddNotification("没有数据可保存", 2.0);
-            }
+            } else AddNotification("没有数据可保存", 2.0);
         }
 
         ImGui::PopStyleVar();
         ImGui::EndChild();
         ImGui::NextColumn();
 
-        /* 右侧表格区域 */
+        // 右侧表格区域
         ImGui::BeginChild("RightPanel", ImVec2(0, 0), true);
         if (dataLoaded && !rows.empty()) {
             // 应用排序状态
@@ -733,9 +676,7 @@ int main(int, char**) {
                         // 防止对操作列排序
                         if (sortColumn == 2) {
                             sortColumn = -1; // 忽略操作列排序
-                        } else {
-                            sortAscending = sorts->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
-                        }
+                        } else sortAscending = sorts->Specs[0].SortDirection == ImGuiSortDirection_Ascending;
                         sorts->SpecsDirty = false;
                     }
                 }
@@ -773,9 +714,7 @@ int main(int, char**) {
                     // 操作列：选中、设为目标、设为源
                     ImGui::PushID(idx + 20000);
                     // 选中行按钮
-                    if (ImGui::Button("选中", ImVec2(50, 0))) {
-                        selectedRow = idx;
-                    }
+                    if (ImGui::Button("选中", ImVec2(50, 0))) selectedRow = idx;
                     ImGui::SameLine();
                     // 设为目标按钮
                     if (ImGui::Button("目标", ImVec2(50, 0))) {
@@ -798,9 +737,7 @@ int main(int, char**) {
                                "提示：点击「选中」确定删除对象；点击「目标」/「源」快速指定合并词。");
         } else if (dataLoaded && rows.empty()) {
             ImGui::TextColored(ImVec4(0.8f, 0.4f, 0.2f, 1.0f), "当前数据为空，请重新加载或添加新行");
-        } else {
-            ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "请先通过左侧面板加载CSV文件");
-        }
+        } else ImGui::TextColored(ImVec4(0.5f, 0.5f, 0.5f, 1.0f), "请先通过左侧面板加载CSV文件");
         ImGui::EndChild();
 
         ImGui::Columns(1);

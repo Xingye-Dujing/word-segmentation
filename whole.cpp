@@ -135,6 +135,29 @@ static bool IsInvisibleOnly(const std::string& str) {
     return true;
 }
 
+// CSV 行解析：严格检查字段数必须为 2，且第二字段为有效整数
+static bool ParseCSVLine(const std::string& line, std::string& word, int& freq) {
+    if (line.empty()) return false;
+    std::vector<std::string> fields;
+    std::stringstream ss(line);
+    std::string field;
+    bool inQuotes = false;
+    for (char c : line) {
+        if (c == '"') inQuotes = !inQuotes;
+        else if (c == ',' && !inQuotes) {
+            fields.push_back(Trim(field));
+            field.clear();
+        } else field.push_back(c);
+    }
+    fields.push_back(Trim(field));
+    if (fields.size() != 2) return false;
+    word = fields[0];
+    if (word.empty()) return false;
+    try { freq = std::stoi(fields[1]); } catch(...) { return false; }
+    if (freq < 0) freq = 0;
+    return true;
+}
+
 /* 界面风格 */
 static void SetupStyle() {
     ImGui::StyleColorsLight();
@@ -177,6 +200,12 @@ static void LoadChineseFont(ImGuiIO& io, float fontSize) {
         io.Fonts->AddFontDefault();
     }
 }
+
+// 词频数据结构
+struct WordFreqRow {
+    std::string word;
+    int freq;
+};
 
 /* 模块1: 文本分析 (基于 cppjieba) */
 
@@ -721,9 +750,8 @@ namespace TextAnalysis {
                 if (ImGui::BeginTabItem("词频统计")) {
                     std::lock_guard<std::mutex> lock(result_mutex);
                     int total = (int)wordFreqPreview.size();
-                    if (total == 0 && !wordFreqFull.empty()) {
-                        ImGui::Text("注：词频统计预览为空，但完整结果已保存");
-                    } else {
+                    if (total == 0 && !wordFreqFull.empty()) ImGui::Text("注：词频统计预览为空，但完整结果已保存");
+                    else {
                         int pageCount = (total + ITEMS_PER_PAGE - 1) / ITEMS_PER_PAGE;
                         if (pageCount == 0) pageCount = 1;
                         if (freqCurrentPage >= pageCount) freqCurrentPage = pageCount - 1;
@@ -753,9 +781,7 @@ namespace TextAnalysis {
             }
         } else if (!hasResult && fileLoaded) {
             ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "点击\"开始完整分析\"以查看结果 (预览限制前%zu条)", PREVIEW_MAX_ITEMS);
-        } else if (!fileLoaded) {
-            ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请先加载一个文本文件");
-        }
+        } else if (!fileLoaded) ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请先加载一个文本文件");
         ImGui::EndChild();
     }
 }
@@ -763,10 +789,6 @@ namespace TextAnalysis {
 /* 模块2: 词频可视化 (基于 ImPlot) */
 
 namespace WordChart {
-    struct WordFreqRow {
-        std::string word;
-        int freq;
-    };
     static std::vector<WordFreqRow> rows;          // 原始数据
     static std::vector<WordFreqRow> displayRows;   // 排序 + TopK 后的子集
     static std::string currentFilePath;
@@ -782,28 +804,6 @@ namespace WordChart {
     static int chartType = 0;   // 0:垂直 1: 水平 2: 饼图 3: 折线
     static const char* chartNames[] = { "垂直柱状图", "水平柱状图", "饼图", "折线图" };
     static bool autoFit = true;
-
-    static bool ParseCSVLine(const std::string& line, std::string& word, int& freq) {
-        if (line.empty()) return false;
-        std::vector<std::string> fields;
-        std::stringstream ss(line);
-        std::string field;
-        bool inQuotes = false;
-        for (char c : line) {
-            if (c == '"') inQuotes = !inQuotes;
-            else if (c == ',' && !inQuotes) {
-                fields.push_back(Trim(field));
-                field.clear();
-            } else field.push_back(c);
-        }
-        fields.push_back(Trim(field));
-        if (fields.size() != 2) return false;
-        word = fields[0];
-        if (word.empty()) return false;
-        try { freq = std::stoi(fields[1]); } catch(...) { return false; }
-        if (freq < 0) freq = 0;
-        return true;
-    }
 
     static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::vector<WordFreqRow>& outRows) {
         std::ifstream file(path);
@@ -829,16 +829,11 @@ namespace WordChart {
         if (!dataLoaded || rows.empty()) { displayRows.clear(); return; }
         displayRows = rows;
         switch (sortOrder) {
-            case 0:
-                std::sort(displayRows.begin(), displayRows.end(),
-                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq > b.freq; });
-                break;
-            case 1:
-                std::sort(displayRows.begin(), displayRows.end(),
-                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq < b.freq; });
-                break;
-            default:
-                std::sort(displayRows.begin(), displayRows.end(),
+            case 0: std::sort(displayRows.begin(), displayRows.end(),
+                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq > b.freq; }); break;
+            case 1: std::sort(displayRows.begin(), displayRows.end(),
+                          [](const WordFreqRow& a, const WordFreqRow& b) { return a.freq < b.freq; }); break;
+            default: std::sort(displayRows.begin(), displayRows.end(),
                           [](const WordFreqRow& a, const WordFreqRow& b) { return a.word < b.word; });
         }
         if ((int)displayRows.size() > topK) displayRows.resize(topK);
@@ -1005,9 +1000,7 @@ namespace WordChart {
             }
         } else if (dataLoaded && rows.empty()) {
             ImGui::TextColored(ImVec4(0.8f,0.4f,0.2f,1.0f), "数据为空，请重新加载");
-        } else {
-            ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请加载词频 CSV 文件");
-        }
+        } else ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请加载词频 CSV 文件");
         ImGui::EndChild();
     }
 }
@@ -1015,10 +1008,6 @@ namespace WordChart {
 /* 模块3: CSV 编辑器 (合并、清洗、编辑) */
 
 namespace CSVEditor {
-    struct WordFreqRow {
-        std::string word;
-        int freq;
-    };
     static std::vector<WordFreqRow> rows;
     static std::string currentFilePath;
     static int loadLimit = 1000;
@@ -1028,6 +1017,7 @@ namespace CSVEditor {
 
     static int sortColumn = -1;
     static bool sortAscending = true;
+    
     static int selectedRow = -1;
     static bool needUpdateSelection = false;
 
@@ -1039,28 +1029,6 @@ namespace CSVEditor {
     static char saveFileName[256] = "merged_result.csv";
     static char saveDir[256] = "./";
 
-    static bool ParseCSVLineStrict(const std::string& line, std::string& word, int& freq) {
-        if (line.empty()) return false;
-        std::vector<std::string> fields;
-        std::stringstream ss(line);
-        std::string field;
-        bool inQuotes = false;
-        for (char c : line) {
-            if (c == '"') inQuotes = !inQuotes;
-            else if (c == ',' && !inQuotes) {
-                fields.push_back(Trim(field));
-                field.clear();
-            } else field.push_back(c);
-        }
-        fields.push_back(Trim(field));
-        if (fields.size() != 2) return false;
-        word = fields[0];
-        if (word.empty()) return false;
-        try { freq = std::stoi(fields[1]); } catch(...) { return false; }
-        if (freq < 0) freq = 0;
-        return true;
-    }
-
     static bool LoadCSV(const std::string& path, int maxRows, bool headerSkip, std::vector<WordFreqRow>& outRows) {
         std::ifstream file(path);
         if (!file.is_open()) return false;
@@ -1071,7 +1039,7 @@ namespace CSVEditor {
         while (std::getline(file, line) && loaded < maxRows && loaded < MAX_LOAD_LIMIT) {
             if (line.empty()) continue;
             std::string word; int freq;
-            if (ParseCSVLineStrict(line, word, freq)) {
+            if (ParseCSVLine(line, word, freq)) {
                 outRows.push_back({word, freq});
                 loaded++;
             } else skipped++;
@@ -1139,8 +1107,7 @@ namespace CSVEditor {
             if (rows[i].word == targetWord) targetIdx = (int)i;
             if (rows[i].word == sourceWord) sourceIdx = (int)i;
         }
-        if (targetIdx == -1 || sourceIdx == -1)
-            AddNotification("[编辑] 未找到目标词或源词", 2.0); return;
+        if (targetIdx == -1 || sourceIdx == -1) AddNotification("[编辑] 未找到目标词或源词", 2.0); return;
         rows[targetIdx].freq += rows[sourceIdx].freq;
         rows.erase(rows.begin() + sourceIdx);
         AddNotification("[编辑] 已将 '" + sourceWord + "' 合并到 '" + targetWord + "'", 2.5);
@@ -1322,9 +1289,7 @@ namespace CSVEditor {
             ImGui::TextColored(ImVec4(0.4f,0.4f,0.4f,1.0f), "提示：点击「选中」确定删除对象；点击「目标」/「源」快速指定合并词。");
         } else if (dataLoaded && rows.empty()) {
             ImGui::TextColored(ImVec4(0.8f,0.4f,0.2f,1.0f), "数据为空，请重新加载或添加新行");
-        } else {
-            ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请加载 CSV 文件");
-        }
+        } else ImGui::TextColored(ImVec4(0.5f,0.5f,0.5f,1.0f), "请加载 CSV 文件");
         ImGui::EndChild();
     }
 }
@@ -1399,9 +1364,11 @@ int main(int, char**) {
         }
 
         // 根据选中的 Tab 绘制对应模块的 UI
-        if (currentTab == 0) TextAnalysis::DrawUI();
-        else if (currentTab == 1) WordChart::DrawUI();
-        else if (currentTab == 2) CSVEditor::DrawUI();
+        switch (currentTab) {
+            case 0: TextAnalysis::DrawUI(); break;
+            case 1: WordChart::DrawUI(); break;
+            case 2: CSVEditor::DrawUI(); // break;
+        }
 
         ImGui::End();
 
@@ -1432,7 +1399,7 @@ int main(int, char**) {
                     WordChart::dataLoaded = true;
                     WordChart::UpdateDisplayRows();
                     AddNotification("[图表] 文件加载成功", 1.5);
-                } else { AddNotification("[图表] 加载失败", 1.5); WordChart::dataLoaded = false; WordChart::rows.clear(); }
+                } else AddNotification("[图表] 加载失败", 1.5); WordChart::dataLoaded = false; WordChart::rows.clear();
             }
             ImGuiFileDialog::Instance()->Close();
         }
